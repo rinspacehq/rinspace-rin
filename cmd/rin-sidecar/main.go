@@ -30,10 +30,14 @@ type provider interface {
 }
 
 type sidecar struct {
-	token     string
-	provider  provider
-	model     string
-	maxTokens int
+	token       string
+	provider    provider
+	model       string
+	maxTokens   int
+	streamAgent bool
+	localConfig func() localModels
+	localClient *http.Client
+	localSlots  chan struct{}
 }
 
 func reply(w http.ResponseWriter, status int, value any) {
@@ -79,6 +83,10 @@ func (s sidecar) authorized(r *http.Request) bool {
 
 func (s sidecar) handler() http.Handler {
 	mux := http.NewServeMux()
+	if s.localConfig != nil && s.localClient != nil {
+		mux.HandleFunc("POST /v1/private/catalog", s.localText)
+		mux.HandleFunc("POST /v1/private/complete", s.localText)
+	}
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		reply(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -203,6 +211,34 @@ func (s sidecar) agentCompletion(w http.ResponseWriter, r *http.Request, profile
 	request := rin.AgentCompletionRequest{OperationID: input.OperationID, Model: s.model, Messages: input.Messages, Tools: input.Tools, MaxTokens: input.MaxOutputTokens, BudgetProfile: profile}
 	if rin.ValidateAgentRequest(request) != nil {
 		problem(w, http.StatusBadRequest, "INVALID_REQUEST")
+		return
+	}
+	if stream, ok := s.provider.(interface {
+		CompleteAgentStream(context.Context, rin.AgentCompletionRequest, func(string)) (rin.AgentCompletion, error)
+	}); ok && s.streamAgent && profile == "" && r.Header.Get("Accept") == "application/x-ndjson" {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Accel-Buffering", "no")
+		sequence := 0
+		write := func(fields map[string]any) {
+			sequence++
+			fields["seq"] = sequence
+			_ = json.NewEncoder(w).Encode(fields)
+			_ = http.NewResponseController(w).Flush()
+		}
+		w.Header().Add("Trailer", "X-Rin-Upstream-Ms, X-Rin-Gateway-Ms")
+		ctx := rin.WithAgentTiming(r.Context(), func(gateway int64, upstream *int64) {
+			w.Header().Set("X-Rin-Gateway-Ms", strconv.FormatInt(gateway, 10))
+			if upstream != nil {
+				w.Header().Set("X-Rin-Upstream-Ms", strconv.FormatInt(*upstream, 10))
+			}
+		})
+		completion, err := stream.CompleteAgentStream(ctx, request, func(text string) { write(map[string]any{"text": text}) })
+		if err != nil || rin.ValidateAgentCompletion(completion, request) != nil {
+			write(map[string]any{"error": "GATEWAY_UNAVAILABLE"})
+			return
+		}
+		write(map[string]any{"result": completion})
 		return
 	}
 	completion, err := s.provider.CompleteAgent(r.Context(), request)
@@ -343,7 +379,12 @@ func main() {
 		return errors.New("gateway redirects are disabled")
 	}}
 	service := sidecar{token: token, provider: rin.OpenAIProvider{Endpoint: endpoint, APIKey: key, Client: client},
-		model: rin.DefaultModel, maxTokens: maxTokens}
+		model: rin.DefaultModel, maxTokens: maxTokens, streamAgent: os.Getenv("RIN_AGENT_STREAMING") == "1"}
+	if os.Getenv("RIN_PRIVATE_INFERENCE") == "1" {
+		service.localConfig = privateSettings
+		service.localClient = privateClient()
+		service.localSlots = make(chan struct{}, 2)
+	}
 	server := &http.Server{Addr: address, Handler: service.handler(), ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 10 * time.Second, WriteTimeout: 15*time.Minute + 10*time.Second, IdleTimeout: 60 * time.Second,
 		MaxHeaderBytes: 8 << 10}

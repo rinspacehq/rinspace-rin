@@ -168,3 +168,30 @@ func TestValidateAgentCompletionRequiresDeclaredBoundedResult(t *testing.T) {
 		t.Fatal("unknown finish reason was accepted")
 	}
 }
+
+func TestHistoryRequiresDeclaredTool(t *testing.T) {
+	for _, name := range []string{"search_project", "apply_project_patch", "compile_project"} {
+		t.Run(name, func(t *testing.T) {
+			request := validAgentFixture("history-1")
+			historical := request.Tools[0]
+			historical.Function.Name = name
+			request.Messages = append(request.Messages,
+				AgentMessage{Role: "assistant", ToolCalls: []AgentToolCall{{
+					ID: "earlier", Type: "function",
+					Function: AgentFunctionCall{Name: name, Arguments: "{}"},
+				}}},
+				AgentMessage{Role: "tool", ToolCallID: "earlier", Content: `{"output":{"ok":true}}`},
+				AgentMessage{Role: "user", Content: "Explain the result."},
+			)
+			if ValidateAgentRequest(request) == nil {
+				t.Fatal("undeclared historical tool was accepted")
+			}
+			// Positive control on the wire format only. Production must project
+			// historical writes into facts when the current mode is read-only.
+			request.Tools = append(request.Tools, historical)
+			if err := ValidateAgentRequest(request); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
