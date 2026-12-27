@@ -281,3 +281,40 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return fn(request)
 }
+
+func TestAgentStreamRequiresFinalVerifiedReceipt(t *testing.T) {
+	request := validAgentFixture("agent-stream")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(body), `"include_usage":true`) || !strings.Contains(string(body), `"stream":true`) ||
+			r.Header.Get("Accept") != "application/x-ndjson" || r.Header.Get("X-Rinspace-Operation-Key") != request.OperationID {
+			t.Error("stream lost the frozen budget, operation or usage request")
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Add("Trailer", "X-Rin-Upstream-Ms")
+		_, _ = io.WriteString(w, `{"seq":1,"text":"正在检查"}`+"\n")
+		w.(http.Flusher).Flush()
+		_, _ = io.WriteString(w, `{"seq":2,"result":`+agentToolResponse+"}\n")
+		w.Header().Set("X-Rin-Upstream-Ms", "0")
+	}))
+	defer server.Close()
+	provider := OpenAIProvider{Endpoint: server.URL + "/v1/chat/completions", APIKey: "test-key"}
+	var preview strings.Builder
+	measured := false
+	ctx := WithAgentTiming(context.Background(), func(gateway int64, model *int64) { measured = gateway >= 0 && model != nil && *model == 0 })
+	result, err := provider.CompleteAgentStream(ctx, request, func(s string) { preview.WriteString(s) })
+	if !measured || err != nil || preview.String() != "正在检查" || len(result.ToolCalls) != 1 || result.Usage.OutputTokens != 20 {
+		t.Fatalf("lost preview or actual tool receipt: %v", err)
+	}
+	for _, body := range []string{
+		`{"seq":1,"text":"partial"}`,
+		`{"seq":2,"result":` + agentToolResponse + `}`,
+		`{"seq":1,"text":"first"}{"seq":1,"result":` + agentToolResponse + `}`,
+		`{"seq":1,"reasoning":"hidden"}`,
+		`{"seq":1,"result":` + agentToolResponse + `}{}`,
+	} {
+		if _, err := readAgentStream(strings.NewReader(body), request, func(string) {}); err == nil {
+			t.Error("unsafe stream accepted")
+		}
+	}
+}

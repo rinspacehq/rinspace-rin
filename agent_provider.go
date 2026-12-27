@@ -9,13 +9,28 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
 
+type agentTimingKey struct{}
+
+// WithAgentTiming reports only the request wall time and an optional upstream
+// duration. Neither the stream nor the saved completion is changed.
+func WithAgentTiming(ctx context.Context, callback func(int64, *int64)) context.Context {
+	return context.WithValue(ctx, agentTimingKey{}, callback)
+}
+
 const agentLengthLimitMessage = "模型输出达到长度上限，未执行工具调用。请缩短任务后重试。"
 
 func (p OpenAIProvider) CompleteAgent(ctx context.Context, input AgentCompletionRequest) (AgentCompletion, error) {
+	return p.CompleteAgentStream(ctx, input, nil)
+}
+
+// CompleteAgentStream forwards provisional text only. Consumers must discard
+// previews on failure and use the validated completion for tools and accounting.
+func (p OpenAIProvider) CompleteAgentStream(ctx context.Context, input AgentCompletionRequest, preview func(string)) (AgentCompletion, error) {
 	if err := ValidateAgentRequest(input); err != nil {
 		return AgentCompletion{}, err
 	}
@@ -23,20 +38,28 @@ func (p OpenAIProvider) CompleteAgent(ctx context.Context, input AgentCompletion
 	if err != nil {
 		return AgentCompletion{}, err
 	}
+	var streamOptions map[string]bool
+	if preview != nil {
+		if input.BudgetProfile != "" && input.BudgetProfile != AgentBudgetV2 {
+			return AgentCompletion{}, errors.New("unsupported stream profile")
+		}
+		streamOptions = map[string]bool{"include_usage": true}
+	}
 	payload, err := json.Marshal(struct {
-		Model       string                `json:"model"`
-		Messages    []AgentMessage        `json:"messages"`
-		Tools       []AgentToolDefinition `json:"tools"`
-		ToolChoice  string                `json:"tool_choice"`
-		Stream      bool                  `json:"stream"`
-		MaxTokens   int                   `json:"max_tokens"`
-		Temperature float64               `json:"temperature"`
-		Thinking    struct {
+		StreamOptions map[string]bool       `json:"stream_options,omitempty"`
+		Model         string                `json:"model"`
+		Messages      []AgentMessage        `json:"messages"`
+		Tools         []AgentToolDefinition `json:"tools"`
+		ToolChoice    string                `json:"tool_choice"`
+		Stream        bool                  `json:"stream"`
+		MaxTokens     int                   `json:"max_tokens"`
+		Temperature   float64               `json:"temperature"`
+		Thinking      struct {
 			Type string `json:"type"`
 		} `json:"thinking"`
 	}{
 		Model: input.Model, Messages: input.Messages, Tools: input.Tools,
-		ToolChoice: "auto", Stream: false, MaxTokens: input.MaxTokens, Temperature: 0.2,
+		ToolChoice: "auto", Stream: preview != nil, StreamOptions: streamOptions, MaxTokens: input.MaxTokens, Temperature: 0.2,
 		Thinking: struct {
 			Type string `json:"type"`
 		}{Type: "disabled"},
@@ -54,12 +77,16 @@ func (p OpenAIProvider) CompleteAgent(ctx context.Context, input AgentCompletion
 	request.Header.Set("Authorization", "Bearer "+p.APIKey)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
+	if preview != nil {
+		request.Header.Set("Accept", "application/x-ndjson")
+	}
 	request.Header.Set("X-Rinspace-Operation-Key", input.OperationID)
 	profile := input.BudgetProfile
 	if profile == "" {
 		profile = AgentBudgetV2
 	}
 	request.Header.Set("X-Rinspace-Budget-Profile", profile)
+	start := time.Now()
 	response, err := p.agentHTTPClient().Do(request)
 	if err != nil {
 		return AgentCompletion{}, err
@@ -67,6 +94,18 @@ func (p OpenAIProvider) CompleteAgent(ctx context.Context, input AgentCompletion
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return AgentCompletion{}, fmt.Errorf("rin agent provider returned HTTP %d", response.StatusCode)
+	}
+	if preview != nil && response.Header.Get("Content-Type") == "application/x-ndjson" {
+		completion, err := readAgentStream(response.Body, input, preview)
+		if callback, ok := ctx.Value(agentTimingKey{}).(func(int64, *int64)); ok && callback != nil && err == nil {
+			elapsed := time.Since(start).Milliseconds()
+			var upstream *int64
+			if n, e := strconv.ParseInt(response.Trailer.Get("X-Rin-Upstream-Ms"), 10, 64); e == nil && n >= 0 && n <= elapsed {
+				upstream = &n
+			}
+			callback(elapsed, upstream)
+		}
+		return completion, err
 	}
 	body, err := readAgentResponse(response)
 	if err != nil {
@@ -278,4 +317,32 @@ func parseAgentCompletion(body []byte, request AgentCompletionRequest) (AgentCom
 		return AgentCompletion{}, err
 	}
 	return completion, nil
+}
+
+func readAgentStream(body io.Reader, input AgentCompletionRequest, preview func(string)) (AgentCompletion, error) {
+	limit := &io.LimitedReader{R: body, N: 3*MaxAgentResponseBytes + 1}
+	stream := json.NewDecoder(limit)
+	stream.DisallowUnknownFields()
+	size := 0
+	for seq := 1; ; seq++ {
+		var event struct {
+			Seq    int             `json:"seq"`
+			Text   string          `json:"text"`
+			Result json.RawMessage `json:"result"`
+		}
+		if stream.Decode(&event) != nil || event.Seq != seq || (event.Text == "") == (len(event.Result) == 0) {
+			return AgentCompletion{}, errors.New("invalid provisional agent response")
+		}
+		if len(event.Result) != 0 {
+			if len(event.Result) > MaxAgentResponseBytes || stream.Decode(new(any)) != io.EOF || limit.N <= 0 {
+				return AgentCompletion{}, errors.New("invalid agent receipt boundary")
+			}
+			return parseAgentCompletion(event.Result, input)
+		}
+		size += len(event.Text)
+		if size > MaxAgentReplyBytes {
+			return AgentCompletion{}, errors.New("agent preview too large")
+		}
+		preview(event.Text)
+	}
 }
